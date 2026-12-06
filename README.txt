@@ -1,0 +1,1 @@
+Cloudflare Worker zamangames-cores-watcher (version 53840720). Env: GITHUB_TOKEN secret, STATE KV namespace zaman-cores-state, TARGET_TAG var. Crons: 17 6 * * * (android), 27 6 * * * (windows), UTC. No secrets included.
