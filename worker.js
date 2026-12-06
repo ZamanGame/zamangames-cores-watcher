@@ -1,0 +1,223 @@
+// cores watcher: detect, verify and stage libretro nightly cores into zamangames-releases.
+// Env: GITHUB_TOKEN (secret), STATE (KV), TARGET_TAG (var, default "cores"),
+// DRY_RUN (var, "1" = never write to GitHub).
+const R = "ZamanGame/zamangames-releases";
+const NEW_TAGS = { android: "cores-android", windows: "cores-windows" };
+const BB = "https://buildbot.libretro.com/nightly/";
+const PLAT = {
+  android: { dir: "android/latest/arm64-v8a/", suf: "_libretro_android.so", pre: "lib", abi: "arm64-v8a", tag: "cores", key: "state", label: "android arm64-v8a" },
+  windows: { dir: "windows/x86_64/latest/", suf: "_libretro.dll", pre: "", abi: "x86_64", tag: "cores-windows", key: "state-windows", label: "windows x86_64" },
+};
+const CORES = {
+  fceumm: { repo: "libretro/libretro-fceumm", re: /\(SVN\) ([0-9a-f]{7,40})/, license: "GPL-2.0", systems: ["nes"] },
+  gambatte: { repo: "libretro/gambatte-libretro", re: /v0\.5\.0-netlink ([0-9a-f]{7,40})/, license: "GPL-2.0", systems: ["gb", "gbc"] },
+  mgba: { repo: "libretro/mgba", re: /0\.11-\d+-([0-9a-f]{7,40})/, license: "MPL-2.0", systems: ["gba"] },
+  pcsx_rearmed: { repo: "libretro/pcsx_rearmed", re: /r26 ([0-9a-f]{7,40})/, license: "GPL-2.0", systems: ["psx"] },
+  snes9x: { repo: "libretro/snes9x", re: /1\.63 ([0-9a-f]{7,40})/, license: "Non-commercial", systems: ["snes"] },
+  genesis_plus_gx: { repo: "libretro/Genesis-Plus-GX", re: /v1\.7\.4 ([0-9a-f]{7,40})/, license: "Non-commercial", systems: ["genesis", "mastersystem"] },  dolphin: { repo: "libretro/dolphin", re: /\d{4}\.\d+\.\d+\+([0-9a-f]{10})/, reWin: /\b([0-9a-f]{40})\b/, license: "GPL-2.0+", systems: ["gc", "wii"] },
+  yabause: { repo: "libretro/yabause", re: /v0\.9\.15 ([0-9a-f]{7,40})/, license: "GPL-2.0", systems: ["saturn"] },
+  play: { repo: "jpd002/Play-", re: /\b\d+\.\d+-\d+-g([0-9a-f]{7,40})/, license: "MIT", systems: ["ps2"] },
+  ppsspp: { repo: "hrydgard/ppsspp", noCommit: true, license: "GPL-2.0", systems: ["psp"] },
+  flycast: { repo: "flyinghead/flycast", noCommit: true, license: "GPL-2.0", systems: ["dc"] },
+  stella: { repo: "stella-emu/stella", noCommit: true, license: "GPL-2.0", systems: ["atari"] },
+  melonds: { repo: "libretro/melonds", re: /0\.9\.3 ([0-9a-f]{7,40})/, noCommit: true, license: "GPL-3.0", systems: ["nds"] },
+  mupen64plus_next_gles3: { only: "android", repo: "libretro/mupen64plus-libretro-nx", re: /3\.0-Vulkan ([0-9a-f]{7,40})/, license: "GPL-2.0", systems: ["n64"] },
+  mupen64plus_next: { only: "windows", repo: "libretro/mupen64plus-libretro-nx", re: /3\.0-Vulkan ([0-9a-f]{7,40})/, license: "GPL-2.0", systems: ["n64"] },
+  mednafen_psx_hw: { only: "windows", repo: "libretro/beetle-psx-libretro", re: /0\.9\.44\.1 ([0-9a-f]{7,40})/, license: "GPL-2.0", systems: ["psx"] },
+  pcsx2: { only: "windows", noCommit: true, license: "GPL-3.0", systems: ["ps2"] },
+  azahar: { only: "windows", repo: "azahar-emu/azahar", noCommit: true, license: "GPL-3.0", systems: ["3ds"] },
+  xenia_edge: { only: "windows", repo: "has207/xenia-edge", noCommit: true, license: "BSD-3-Clause", systems: ["xbox360"] },
+  rpcs3: { manual: true, commit: "df9785c5", license: "GPL-2.0", systems: ["ps3"] },
+};
+const ids = Object.keys(CORES);
+const idsFor = (p) => ids.filter((i) => !CORES[i].only || CORES[i].only === p);
+
+export function parseCommit(bytes, re) {
+  const s = new TextDecoder("latin1").decode(bytes);
+  const m = re.exec(s);
+  return m ? m[1] : null;
+}
+export async function unzipFirst(buf) {
+  const v = new DataView(buf);
+  if (v.getUint32(0, true) !== 0x04034b50) throw new Error("not a zip");
+  const method = v.getUint16(8, true), csize = v.getUint32(18, true);
+  const nl = v.getUint16(26, true), el = v.getUint16(28, true);
+  const data = new Uint8Array(buf, 30 + nl + el, csize);
+  if (method === 0) return data;
+  const ds = new Blob([data]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+  return new Uint8Array(await new Response(ds).arrayBuffer());
+}
+export async function sha256(bytes) {
+  const d = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(d)].map(b => b.toString(16).padStart(2, "0")).join("");
+}
+
+function gh(e, path, o = {}, host = "https://api.github.com") {
+  return fetch(host + path, { ...o, headers: { Authorization: "Bearer " + e.GITHUB_TOKEN, "User-Agent": "zaman-watcher", Accept: "application/vnd.github+json", ...(o.headers || {}) } });
+}
+async function fullCommit(e, repo, short) {
+  const r = await fetch("https://api.github.com/repos/" + repo + "/commits/" + short, { headers: { "User-Agent": "zaman-watcher", Accept: "application/vnd.github+json", Authorization: "Bearer " + e.GITHUB_TOKEN } });
+  if (!r.ok) return null;
+  const j = await r.json();
+  return /^[0-9a-f]{40}$/.test(j.sha || "") && j.sha.startsWith(short) ? j.sha : null;
+}
+async function issue(e, title, body) {
+  return;
+  const l = await (await gh(e, "/repos/" + R + "/issues?state=open&per_page=50")).json();
+  const o = Array.isArray(l) ? l.find(i => !i.pull_request && i.title === title) : null;
+  if (o) await gh(e, "/repos/" + R + "/issues/" + o.number + "/comments", { method: "POST", body: JSON.stringify({ body }) });
+  else await gh(e, "/repos/" + R + "/issues", { method: "POST", body: JSON.stringify({ title, body }) });
+}
+async function getRelease(e, tag) {
+  let r = await gh(e, "/repos/" + R + "/releases/tags/" + tag);
+  if (r.status === 404) {
+    r = await gh(e, "/repos/" + R + "/releases", { method: "POST", body: JSON.stringify({ tag_name: tag, name: tag, prerelease: true, make_latest: "false", body: "Core mirror maintained by the core mirror watcher. See cores.json." }) });
+  }
+  return r.json();
+}
+async function putAsset(e, rel, name, bytes, type) {
+  const old = (rel.assets || []).find(a => a.name === name);
+  const tmp = name + ".new";
+  const stale = (rel.assets || []).find(a => a.name === tmp);
+  if (stale) await gh(e, "/repos/" + R + "/releases/assets/" + stale.id, { method: "DELETE" });
+  const r = await gh(e, "/repos/" + R + "/releases/" + rel.id + "/assets?name=" + encodeURIComponent(tmp), { method: "POST", body: bytes, headers: { "Content-Type": type } }, "https://uploads.github.com");
+  if (!r.ok) throw new Error("upload " + name + " " + r.status);
+  const up = await r.json();
+  if (!up || up.size !== bytes.length) throw new Error("upload size mismatch " + name);
+  const leftover = (rel.assets || []).find(a => a.name === name + ".old");
+  if (leftover) await gh(e, "/repos/" + R + "/releases/assets/" + leftover.id, { method: "DELETE" });
+  if (old) {
+    const bk = await gh(e, "/repos/" + R + "/releases/assets/" + old.id, { method: "PATCH", body: JSON.stringify({ name: name + ".old" }) });
+    if (!bk.ok) throw new Error("backup rename " + name + " " + bk.status);
+  }
+  const rn = await gh(e, "/repos/" + R + "/releases/assets/" + up.id, { method: "PATCH", body: JSON.stringify({ name }) });
+  if (!rn.ok) {
+    if (old) await gh(e, "/repos/" + R + "/releases/assets/" + old.id, { method: "PATCH", body: JSON.stringify({ name }) });
+    throw new Error("rename " + name + " " + rn.status);
+  }
+  if (old) await gh(e, "/repos/" + R + "/releases/assets/" + old.id, { method: "DELETE" });
+}
+
+export async function processCore(e, id, meta, P) {
+  const c = CORES[id];
+  const zr = await fetch(BB + P.dir + id + P.suf + ".zip");
+  if (!zr.ok) throw new Error("download " + id + " " + zr.status);
+  const so = await unzipFirst(await zr.arrayBuffer());
+  const mz = so[0] === 0x4d && so[1] === 0x5a, elf = so[0] === 0x7f && so[1] === 0x45 && so[2] === 0x4c && so[3] === 0x46;
+  if (so.length < 100000 || !(P.abi === "x86_64" ? mz : elf)) throw new Error("not a valid " + P.abi + " binary: " + id);
+  const re = (P === PLAT.windows && c.reWin) || c.re;
+  const short = re ? parseCommit(so, re) : null;
+  if (!short && !c.noCommit) throw new Error("no commit string in " + id);
+  const commit = short ? await fullCommit(e, c.repo, short) : null;
+  if (short && !commit) throw new Error("commit " + short + " not found on GitHub for " + id);
+  const file = P.pre + id + P.suf;
+  return {
+    so, file, entry: {
+      name: id, file, abi: P.abi, bytes: so.length, sha256: await sha256(so),
+      url: "https://github.com/" + R + "/releases/download/" + P.tag + "/" + file,
+      systems: c.systems, commit: commit || "", commit_verified: !!commit,
+      source_url: commit ? "https://github.com/" + c.repo + "/tree/" + commit : BB + P.dir + id + P.suf + ".zip",
+      ...(!commit && c.repo ? { source_repo: "https://github.com/" + c.repo } : {}),
+      license: c.license, build_date: meta.m, built_by: "libretro buildbot nightly " + P.label,
+    },
+  };
+}
+
+export async function check(e, plat = "android") {
+  const isNew = true;
+  const P = isNew ? { ...PLAT[plat], tag: NEW_TAGS[plat], key: PLAT[plat].key + "-new" } : PLAT[plat], tag = (!isNew && plat === "android" && e.TARGET_TAG) || P.tag, dry = e.DRY_RUN === "1";
+  const p = JSON.parse((await e.STATE.get(P.key)) || "{}"), n = {}, changed = [];
+  const stale = [];
+  for (const id of idsFor(plat)) {
+    let m = null, c = null;
+    try { const rs = await fetch(BB + P.dir + id + P.suf + ".zip", { method: "HEAD" }); if (rs.ok) { m = rs.headers.get("last-modified"); c = rs.headers.get("content-length"); } } catch (x) {}
+    if (!m && !c) { n[id] = p[id] || null; continue; }
+    n[id] = { m, c };
+    const q = p[id];
+    if (CORES[id].manual) { if (q && (q.m !== m || q.c !== c)) stale.push(id); continue; }
+    if (!q || q.m !== m || q.c !== c) changed.push(id);
+  }
+  const done = [], failed = [];
+  if ((changed.length || e.FORCE === "1") && !dry) {
+    const rel = await getRelease(e, tag);
+    const mf = rel.assets && rel.assets.find(a => a.name === "cores.json");
+    let cur = { schema: 1, cores: [] };
+    if (mf) { const mr = await fetch(mf.browser_download_url); if (!mr.ok) throw new Error("cannot read existing cores.json, aborting to keep it intact: " + mr.status); cur = await mr.json(); if (!Array.isArray(cur.cores)) throw new Error("existing cores.json malformed, aborting"); }
+    const byName = Object.fromEntries((cur.cores || []).map(x => [x.name, x]));
+    const todo = idsFor(plat).filter(i => !CORES[i].manual && (changed.includes(i) || !byName[i]));
+    const MAXPER = 3;
+    for (const id of todo.slice(MAXPER)) n[id] = p[id] || null;
+    for (const id of todo.slice(0, MAXPER)) {
+      try {
+        const r = await processCore(e, id, n[id], P);
+        await putAsset(e, rel, r.file, r.so, "application/octet-stream");
+        byName[id] = r.entry; done.push(id + "@" + (r.entry.commit ? r.entry.commit.slice(0, 7) : "unverified"));
+      } catch (x) { failed.push(id + ": " + x.message); n[id] = p[id] || null; }
+    }
+    if (done.length) {
+      const out = JSON.stringify({ schema: 1, cores: ids.filter(i => byName[i]).map(i => byName[i]) }, null, 1);
+      await putAsset(e, await getRelease(e, tag), "cores.json", new TextEncoder().encode(out), "application/json");
+    }
+    await issue(e, "cores update (" + plat + ")", "Run " + new Date().toISOString() + " into release '" + tag + "'. Published: " + (done.join(", ") || "none") + ". Failed: " + (failed.join("; ") || "none") + ".");
+  }
+  await e.STATE.put(P.key, JSON.stringify(n));
+  return { plat, changed, done, failed, stale, dry };
+}
+
+export async function pushManual(e, id) {
+  const P = PLAT.android, c = CORES[id], tag = NEW_TAGS.android;
+  if (!c || !c.manual) throw new Error("not a manual core: " + id);
+  const zr = await fetch(BB + P.dir + id + P.suf + ".zip");
+  if (!zr.ok) throw new Error("download " + id + " " + zr.status);
+  const lm = zr.headers.get("last-modified");
+  const so = await unzipFirst(await zr.arrayBuffer());
+  const file = id + P.suf;
+  const entry = {
+    name: id, file, abi: P.abi, bytes: so.length, sha256: await sha256(so),
+    url: "https://github.com/" + R + "/releases/download/" + tag + "/" + file,
+    systems: c.systems, commit: c.commit, commit_verified: false,
+    source_url: BB + P.dir + id + P.suf + ".zip",
+    license: c.license, build_date: lm, built_by: "libretro buildbot nightly " + P.label,
+  };
+  const rel = await getRelease(e, tag);
+  await putAsset(e, rel, file, so, "application/octet-stream");
+  const rel2 = await getRelease(e, tag);
+  const mf = rel2.assets && rel2.assets.find(a => a.name === "cores.json");
+  let cur = { schema: 1, cores: [] };
+  if (mf) { try { cur = await (await fetch(mf.browser_download_url)).json(); } catch (x) {} }
+  const byName = Object.fromEntries((cur.cores || []).map(x => [x.name, x]));
+  byName[id] = entry;
+  const out = JSON.stringify({ schema: 1, cores: ids.filter(i => byName[i]).map(i => byName[i]) }, null, 1);
+  await putAsset(e, rel2, "cores.json", new TextEncoder().encode(out), "application/json");
+  await issue(e, "cores update (android)", "Manual push of " + id + " into release '" + tag + "' at " + new Date().toISOString() + ". Source commit " + c.commit + " from buildbot index, unverified (source repo not publicly readable). sha256 " + entry.sha256 + ".");
+  return entry;
+}
+async function checkAll(e) {
+  const out = [];
+  for (const pl of ["android", "windows"]) {
+    try { out.push(await check(e, pl)); } catch (err) { out.push({ plat: pl, error: String(err && err.stack || err) }); }
+  }
+  return out;
+}
+export default {
+  async scheduled(v, e, x) {
+    x.waitUntil((async () => {
+      let r;
+      const pl = v.cron === "17 6 * * *" ? ["android"] : v.cron === "27 6 * * *" ? ["windows"] : [Math.floor(v.scheduledTime / 300000) % 2 ? "windows" : "android"];
+      try { r = []; for (const q of pl) { try { r.push(await check(e, q)); } catch (err) { r.push({ plat: q, error: String(err && err.stack || err) }); } } } catch (err) { r = { error: String(err && err.stack || err) }; }
+      await e.STATE.put("last", JSON.stringify({ at: new Date().toISOString(), r }));
+    })());
+  },
+  async fetch(req, e) {
+    const u = new URL(req.url);
+    if ((u.pathname === "/run" || u.pathname === "/push") && ["4182a7def3b55ea6fe8bbda01142bf4fcc14d9ea4d32a2f9f2d80049bbd5a889", "7260a9f7cdf73c4c0857a04dcad5ba48c100352536ca80b2e742d0a98993246b"].includes(await sha256(new TextEncoder().encode(u.searchParams.get("k") || "")))) {
+      let r;
+      try { const pp = u.searchParams.get("p"); if (u.pathname === "/push") { r = await pushManual(e, pp); } else { r = PLAT[pp] ? await check(e, pp) : await checkAll(e); } } catch (err) { r = { error: String(err && err.stack || err) }; }
+      await e.STATE.put("last", JSON.stringify({ at: new Date().toISOString(), r }));
+      return new Response(JSON.stringify(r), { headers: { "content-type": "application/json" } });
+    }
+    return new Response("core mirror watcher. Runs daily.");
+  },
+};
+
+
