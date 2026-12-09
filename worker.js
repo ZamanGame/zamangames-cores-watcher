@@ -68,6 +68,14 @@ async function issue(e, title, body) {
   if (o) await gh(e, "/repos/" + R + "/issues/" + o.number + "/comments", { method: "POST", body: JSON.stringify({ body }) });
   else await gh(e, "/repos/" + R + "/issues", { method: "POST", body: JSON.stringify({ title, body }) });
 }
+async function alert(e, title, body) {
+  try {
+    const l = await (await gh(e, "/repos/" + R + "/issues?state=open&per_page=50")).json();
+    const o = Array.isArray(l) ? l.find(i => !i.pull_request && i.title === title) : null;
+    if (o) await gh(e, "/repos/" + R + "/issues/" + o.number + "/comments", { method: "POST", body: JSON.stringify({ body }) });
+    else await gh(e, "/repos/" + R + "/issues", { method: "POST", body: JSON.stringify({ title, body }) });
+  } catch (x) { console.log("alert failed: " + (x && x.message)); }
+}
 async function getRelease(e, tag) {
   let r = await gh(e, "/repos/" + R + "/releases/tags/" + tag);
   if (r.status === 404) {
@@ -156,11 +164,19 @@ export async function check(e, plat = "android") {
     const todo = idsFor(plat).filter(i => !CORES[i].manual && (changed.includes(i) || !byName[i]));
     const MAXPER = 3;
     for (const id of todo.slice(MAXPER)) n[id] = p[id] || null;
-    const rejected = [];
+    const rejected = [], alerts = [];
     for (const id of todo.slice(0, MAXPER)) {
       try {
         const older = olderThanPublished(id, n[id], byName[id]);
-        if (older) { rejected.push(older); console.log("REJECT older build: " + older); n[id] = p[id] || null; continue; }
+        if (older) {
+          const cand = (n[id] && n[id].m) || "an older build";
+          const streak = ((p[id] && p[id].rb) || 0) + 1;
+          n[id] = { ...(p[id] || {}), rb: streak };
+          rejected.push(older + " (run " + streak + " in a row)");
+          console.log("REJECT older build: " + older + " streak=" + streak);
+          if (streak === 2) alerts.push(id + ": buildbot is still on " + cand + " while published is " + (byName[id] && byName[id].build_date) + " (second run in a row)");
+          continue;
+        }
         const r = await processCore(e, id, n[id], P);
         await putAsset(e, rel, r.file, r.so, "application/octet-stream");
         byName[id] = r.entry; done.push(id + "@" + (r.entry.commit ? r.entry.commit.slice(0, 7) : "unverified"));
@@ -170,6 +186,7 @@ export async function check(e, plat = "android") {
       const out = JSON.stringify({ schema: 1, cores: ids.filter(i => byName[i]).map(i => byName[i]) }, null, 1);
       await putAsset(e, await getRelease(e, tag), "cores.json", new TextEncoder().encode(out), "application/json");
     }
+    if (alerts.length) await alert(e, "cores: buildbot going backwards (" + plat + ")", "The mirror refused a build older than the published one on two runs in a row:\n\n" + alerts.join("\n") + "\n\nPublished manifest left unchanged. Check buildbot before the next run.");
     await issue(e, "cores update (" + plat + ")", "Run " + new Date().toISOString() + " into release '" + tag + "'. Published: " + (done.join(", ") || "none") + ". Failed: " + (failed.join("; ") || "none") + ". Rejected (build older than published): " + (rejected.join("; ") || "none") + ".");
     await e.STATE.put(P.key, JSON.stringify(n));
     return { plat, changed, done, failed, rejected, stale, dry };
@@ -238,7 +255,7 @@ export default {
       await e.STATE.put("last", JSON.stringify({ at: new Date().toISOString(), r }));
       return new Response(JSON.stringify(r), { headers: { "content-type": "application/json" } });
     }
-    return new Response("core mirror watcher. Runs daily.");
+    return new Response("core mirror watcher. Runs daily. guard=stale-reject-2026-12-09");
   },
 };
 
