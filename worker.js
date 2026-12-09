@@ -98,6 +98,15 @@ async function putAsset(e, rel, name, bytes, type) {
   if (old) await gh(e, "/repos/" + R + "/releases/assets/" + old.id, { method: "DELETE" });
 }
 
+// A buildbot build dated before the one already published is not an update: reject it and say so in the log.
+// Unparseable dates fall through (nothing proven older), so a format change cannot freeze the manifest.
+function olderThanPublished(id, cand, pub) {
+  const cd = cand && cand.m ? Date.parse(cand.m) : NaN;
+  const pd = pub && pub.build_date ? Date.parse(pub.build_date) : NaN;
+  if (isNaN(cd) || isNaN(pd) || !(cd < pd)) return null;
+  return id + " buildbot " + cand.m + " is older than published " + pub.build_date;
+}
+
 export async function processCore(e, id, meta, P) {
   const c = CORES[id];
   const zr = await fetch(BB + P.dir + id + P.suf + ".zip");
@@ -147,8 +156,11 @@ export async function check(e, plat = "android") {
     const todo = idsFor(plat).filter(i => !CORES[i].manual && (changed.includes(i) || !byName[i]));
     const MAXPER = 3;
     for (const id of todo.slice(MAXPER)) n[id] = p[id] || null;
+    const rejected = [];
     for (const id of todo.slice(0, MAXPER)) {
       try {
+        const older = olderThanPublished(id, n[id], byName[id]);
+        if (older) { rejected.push(older); console.log("REJECT older build: " + older); n[id] = p[id] || null; continue; }
         const r = await processCore(e, id, n[id], P);
         await putAsset(e, rel, r.file, r.so, "application/octet-stream");
         byName[id] = r.entry; done.push(id + "@" + (r.entry.commit ? r.entry.commit.slice(0, 7) : "unverified"));
@@ -158,10 +170,12 @@ export async function check(e, plat = "android") {
       const out = JSON.stringify({ schema: 1, cores: ids.filter(i => byName[i]).map(i => byName[i]) }, null, 1);
       await putAsset(e, await getRelease(e, tag), "cores.json", new TextEncoder().encode(out), "application/json");
     }
-    await issue(e, "cores update (" + plat + ")", "Run " + new Date().toISOString() + " into release '" + tag + "'. Published: " + (done.join(", ") || "none") + ". Failed: " + (failed.join("; ") || "none") + ".");
+    await issue(e, "cores update (" + plat + ")", "Run " + new Date().toISOString() + " into release '" + tag + "'. Published: " + (done.join(", ") || "none") + ". Failed: " + (failed.join("; ") || "none") + ". Rejected (build older than published): " + (rejected.join("; ") || "none") + ".");
+    await e.STATE.put(P.key, JSON.stringify(n));
+    return { plat, changed, done, failed, rejected, stale, dry };
   }
   await e.STATE.put(P.key, JSON.stringify(n));
-  return { plat, changed, done, failed, stale, dry };
+  return { plat, changed, done, failed, rejected: [], stale, dry };
 }
 
 export async function pushManual(e, id) {
@@ -170,6 +184,15 @@ export async function pushManual(e, id) {
   const zr = await fetch(BB + P.dir + id + P.suf + ".zip");
   if (!zr.ok) throw new Error("download " + id + " " + zr.status);
   const lm = zr.headers.get("last-modified");
+  const rel = await getRelease(e, tag);
+  const mf0 = rel.assets && rel.assets.find(a => a.name === "cores.json");
+  if (mf0) {
+    let cur0 = { schema: 1, cores: [] };
+    try { cur0 = await (await fetch(mf0.browser_download_url)).json(); } catch (x) {}
+    const pub0 = (cur0.cores || []).find(x => x.name === id);
+    const older = olderThanPublished(id, { m: lm }, pub0);
+    if (older) throw new Error("rejected, " + older);
+  }
   const so = await unzipFirst(await zr.arrayBuffer());
   const file = id + P.suf;
   const entry = {
@@ -179,7 +202,6 @@ export async function pushManual(e, id) {
     source_url: BB + P.dir + id + P.suf + ".zip",
     license: c.license, build_date: lm, built_by: "libretro buildbot nightly " + P.label,
   };
-  const rel = await getRelease(e, tag);
   await putAsset(e, rel, file, so, "application/octet-stream");
   const rel2 = await getRelease(e, tag);
   const mf = rel2.assets && rel2.assets.find(a => a.name === "cores.json");
