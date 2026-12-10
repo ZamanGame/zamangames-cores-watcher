@@ -42,6 +42,8 @@ export async function unzipFirst(buf) {
   if (v.getUint32(0, true) !== 0x04034b50) throw new Error("not a zip");
   const method = v.getUint16(8, true), csize = v.getUint32(18, true);
   const nl = v.getUint16(26, true), el = v.getUint16(28, true);
+  if (buf.byteLength < 30 + nl + el + csize) throw new Error("truncated zip entry");
+  if (method !== 0 && method !== 8) throw new Error("unsupported zip compression method " + method);
   const data = new Uint8Array(buf, 30 + nl + el, csize);
   if (method === 0) return data;
   const ds = new Blob([data]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
