@@ -106,6 +106,7 @@ async function putAsset(e, rel, name, bytes, type) {
   if (old) await gh(e, "/repos/" + R + "/releases/assets/" + old.id, { method: "DELETE" });
 }
 
+const HOLD_ANDROID = ["pcsx_rearmed", "ppsspp"];
 // A buildbot build dated before the one already published is not an update: reject it and say so in the log.
 // Unparseable dates fall through (nothing proven older), so a format change cannot freeze the manifest.
 function olderThanPublished(id, cand, pub) {
@@ -161,7 +162,13 @@ export async function check(e, plat = "android") {
     let cur = { schema: 1, cores: [] };
     if (mf) { const mr = await fetch(mf.browser_download_url); if (!mr.ok) throw new Error("cannot read existing cores.json, aborting to keep it intact: " + mr.status); cur = await mr.json(); if (!Array.isArray(cur.cores)) throw new Error("existing cores.json malformed, aborting"); }
     const byName = Object.fromEntries((cur.cores || []).map(x => [x.name, x]));
-    const todo = idsFor(plat).filter(i => !CORES[i].manual && (changed.includes(i) || !byName[i]));
+    // Held cores stay on the published build until they are tested on a real arm64 device (decision 9 Dec 2026):
+    // an untested core must not reach the mirror just because it is newer.
+    const held = plat === "android" ? HOLD_ANDROID : [];
+    for (const id of held) if (changed.includes(id)) n[id] = p[id] || null;
+    // Oldest published build first, never-published first: a fixed order starved cores behind three that rebuild daily.
+    const age = i => (byName[i] && Date.parse(byName[i].build_date)) || 0;
+    const todo = idsFor(plat).filter(i => !CORES[i].manual && !held.includes(i) && (changed.includes(i) || !byName[i])).sort((x, y) => age(x) - age(y));
     const MAXPER = 3;
     for (const id of todo.slice(MAXPER)) n[id] = p[id] || null;
     const rejected = [], alerts = [];
@@ -255,7 +262,7 @@ export default {
       await e.STATE.put("last", JSON.stringify({ at: new Date().toISOString(), r }));
       return new Response(JSON.stringify(r), { headers: { "content-type": "application/json" } });
     }
-    return new Response("core mirror watcher. Runs daily. guard=stale-reject-2026-12-09");
+    return new Response("core mirror watcher. Runs daily. guard=stale-reject-2026-12-09 order=oldest-first hold=pcsx_rearmed,ppsspp");
   },
 };
 
