@@ -249,7 +249,7 @@ export default {
   async scheduled(v, e, x) {
     x.waitUntil((async () => {
       let r;
-      const pl = v.cron === "17 6 * * *" ? ["android"] : v.cron === "27 6 * * *" ? ["windows"] : [Math.floor(v.scheduledTime / 300000) % 2 ? "windows" : "android"];
+      const pl = ["17 6 * * *", "17 12 * * *", "17 18 * * *"].includes(v.cron) ? ["android"] : v.cron === "27 6 * * *" ? ["windows"] : [Math.floor(v.scheduledTime / 300000) % 2 ? "windows" : "android"];
       try { r = []; for (const q of pl) { try { r.push(await check(e, q)); } catch (err) { r.push({ plat: q, error: String(err && err.stack || err) }); } } } catch (err) { r = { error: String(err && err.stack || err) }; }
       await e.STATE.put("last", JSON.stringify({ at: new Date().toISOString(), r }));
     })());
@@ -262,7 +262,7 @@ export default {
       await e.STATE.put("last", JSON.stringify({ at: new Date().toISOString(), r }));
       return new Response(JSON.stringify(r), { headers: { "content-type": "application/json" } });
     }
-    return new Response("core mirror watcher. Runs daily. guard=stale-reject-2026-12-09 order=oldest-first hold=pcsx_rearmed,ppsspp");
+    return new Response("core mirror watcher. Runs daily. guard=stale-reject-2026-12-09 order=oldest-first hold=pcsx_rearmed,ppsspp runs=3");
   },
 };
 
