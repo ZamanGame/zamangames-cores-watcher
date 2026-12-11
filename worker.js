@@ -118,18 +118,35 @@ async function putAsset(e, rel, name, bytes, type, retainOld = false) {
   }
   const finish = async () => {
     if (!old) return;
-    try {
-      const r = await del(old.id);
-      if (!r.ok && r.status !== 404) console.warn("backup cleanup failed: " + name + " " + r.status);
-    } catch (err) { console.warn("backup cleanup failed: " + name + " " + err.message); }
+    await removeBackup(e, old, name);
   };
   const undo = async () => {
     const removed = await del(up.id);
     if (!removed.ok && removed.status !== 404) throw new Error("cannot remove unregistered asset: " + name);
     if (old && !(await rename(old.id, name)).ok) throw new Error("cannot restore prior asset: " + name);
   };
-  if (!retainOld) await finish();
+  if (!retainOld) {
+    try { await finish(); }
+    catch (err) { err.manifestCommitted = name === "cores.json"; throw err; }
+  }
   return { finish, undo };
+}
+
+// Only call this after the canonical asset and its registration have been verified.
+async function removeBackup(e, backup, name) {
+  if (!backup) return;
+  const path = "/repos/" + R + "/releases/assets/" + backup.id;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await gh(e, path, { method: "DELETE" });
+      if (res.ok || res.status === 404) return;
+      if (res.status < 500 || attempt === 1) throw new Error("GitHub HTTP " + res.status);
+    } catch (err) {
+      if (attempt === 1 || /^GitHub HTTP 4/.test(err.message)) {
+        throw new Error("registered " + name + " but backup cleanup failed: " + err.message);
+      }
+    }
+  }
 }
 
 // Build the exact manifest before any binary write. Register from the same candidate
@@ -145,16 +162,29 @@ export async function publishCore(e, rel, tag, byName, candidate) {
     throw new Error("core not registered with matching file, URL and digest: " + file);
   }
   const encoded = new TextEncoder().encode(JSON.stringify(manifest, null, 1));
-  const binary = await putAsset(e, rel, file, so, "application/octet-stream", true);
+  const existing = (rel.assets || []).find(a => a.name === file);
+  const unchanged = existing && existing.digest === "sha256:" + entry.sha256 && existing.size === entry.bytes;
+  const binary = unchanged ? null : await putAsset(e, rel, file, so, "application/octet-stream", true);
   try {
     await putAsset(e, rel, "cores.json", encoded, "application/json");
   } catch (err) {
-    try { await binary.undo(); }
-    catch (rollback) { throw new Error("manifest publish failed and binary rollback failed: " + err.message + "; " + rollback.message); }
+    // A cleanup error after a successful manifest swap is not a failed manifest swap.
+    if (err.manifestCommitted) {
+      byName[entry.name] = entry;
+      if (binary) await binary.finish();
+      throw err;
+    }
+    if (binary) {
+      try { await binary.undo(); }
+      catch (rollback) { throw new Error("manifest publish failed and binary rollback failed: " + err.message + "; " + rollback.message); }
+    }
     throw err;
   }
-  await binary.finish();
   byName[entry.name] = entry;
+  if (binary) await binary.finish();
+  else if (!manifest.cores.some(c => c.file === file + ".old" || c.url === expectedUrl + ".old")) {
+    await removeBackup(e, (rel.assets || []).find(a => a.name === file + ".old"), file);
+  }
 }
 
 const HOLD_ANDROID = ["pcsx_rearmed", "ppsspp", "play"];
@@ -304,7 +334,7 @@ export default {
       await e.STATE.put("last", JSON.stringify({ at: new Date().toISOString(), r }));
       return new Response(JSON.stringify(r), { headers: { "content-type": "application/json" } });
     }
-    return new Response("core mirror watcher. Runs daily. guard=manifest-required-v1 order=oldest-first hold=pcsx_rearmed,ppsspp,play runs=3");
+    return new Response("core mirror watcher. Runs daily. guard=manifest-required-v2 order=oldest-first hold=pcsx_rearmed,ppsspp,play runs=3");
   },
 };
 
