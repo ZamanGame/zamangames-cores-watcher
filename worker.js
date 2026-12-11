@@ -85,7 +85,7 @@ async function getRelease(e, tag) {
   }
   return r.json();
 }
-async function putAsset(e, rel, name, bytes, type) {
+async function putAsset(e, rel, name, bytes, type, retainOld = false) {
   const old = (rel.assets || []).find(a => a.name === name);
   const tmp = name + ".new";
   const stale = (rel.assets || []).find(a => a.name === tmp);
@@ -93,22 +93,71 @@ async function putAsset(e, rel, name, bytes, type) {
   const r = await gh(e, "/repos/" + R + "/releases/" + rel.id + "/assets?name=" + encodeURIComponent(tmp), { method: "POST", body: bytes, headers: { "Content-Type": type } }, "https://uploads.github.com");
   if (!r.ok) throw new Error("upload " + name + " " + r.status);
   const up = await r.json();
-  if (!up || up.size !== bytes.length) throw new Error("upload size mismatch " + name);
-  const leftover = (rel.assets || []).find(a => a.name === name + ".old");
-  if (leftover) await gh(e, "/repos/" + R + "/releases/assets/" + leftover.id, { method: "DELETE" });
-  if (old) {
-    const bk = await gh(e, "/repos/" + R + "/releases/assets/" + old.id, { method: "PATCH", body: JSON.stringify({ name: name + ".old" }) });
-    if (!bk.ok) throw new Error("backup rename " + name + " " + bk.status);
+  const del = id => gh(e, "/repos/" + R + "/releases/assets/" + id, { method: "DELETE" });
+  const rename = (id, newName) => gh(e, "/repos/" + R + "/releases/assets/" + id, { method: "PATCH", body: JSON.stringify({ name: newName }) });
+  if (!up || !up.id || up.size !== bytes.length || up.digest !== "sha256:" + await sha256(bytes)) {
+    if (up && up.id) await del(up.id);
+    throw new Error("uploaded asset size or digest mismatch: " + name);
   }
-  const rn = await gh(e, "/repos/" + R + "/releases/assets/" + up.id, { method: "PATCH", body: JSON.stringify({ name }) });
-  if (!rn.ok) {
-    if (old) await gh(e, "/repos/" + R + "/releases/assets/" + old.id, { method: "PATCH", body: JSON.stringify({ name }) });
-    throw new Error("rename " + name + " " + rn.status);
+  let moved = false;
+  try {
+    const leftover = (rel.assets || []).find(a => a.name === name + ".old");
+    if (leftover && !(await del(leftover.id)).ok) throw new Error("cannot clear old backup: " + name);
+    if (old) {
+      const bk = await rename(old.id, name + ".old");
+      if (!bk.ok) throw new Error("backup rename " + name + " " + bk.status);
+      moved = true;
+    }
+    const rn = await rename(up.id, name);
+    if (!rn.ok) throw new Error("rename " + name + " " + rn.status);
+  } catch (err) {
+    const removed = await del(up.id);
+    const restored = moved ? await rename(old.id, name) : null;
+    if (!removed.ok && removed.status !== 404 || restored && !restored.ok) throw new Error("asset swap rollback failed: " + name + "; " + err.message);
+    throw err;
   }
-  if (old) await gh(e, "/repos/" + R + "/releases/assets/" + old.id, { method: "DELETE" });
+  const finish = async () => {
+    if (!old) return;
+    try {
+      const r = await del(old.id);
+      if (!r.ok && r.status !== 404) console.warn("backup cleanup failed: " + name + " " + r.status);
+    } catch (err) { console.warn("backup cleanup failed: " + name + " " + err.message); }
+  };
+  const undo = async () => {
+    const removed = await del(up.id);
+    if (!removed.ok && removed.status !== 404) throw new Error("cannot remove unregistered asset: " + name);
+    if (old && !(await rename(old.id, name)).ok) throw new Error("cannot restore prior asset: " + name);
+  };
+  if (!retainOld) await finish();
+  return { finish, undo };
 }
 
-const HOLD_ANDROID = ["pcsx_rearmed", "ppsspp"];
+// Build the exact manifest before any binary write. Register from the same candidate
+// used for upload, never from a second list of allowed IDs.
+export async function publishCore(e, rel, tag, byName, candidate) {
+  const { file, so, entry } = candidate;
+  const next = { ...byName, [entry.name]: entry };
+  const manifest = { schema: 1, cores: Object.values(next) };
+  const matches = manifest.cores.filter(c => c.file === file);
+  const expectedUrl = "https://github.com/" + R + "/releases/download/" + tag + "/" + file;
+  if (matches.length !== 1 || matches[0] !== entry || entry.url !== expectedUrl ||
+      entry.bytes !== so.length || entry.sha256 !== await sha256(so)) {
+    throw new Error("core not registered with matching file, URL and digest: " + file);
+  }
+  const encoded = new TextEncoder().encode(JSON.stringify(manifest, null, 1));
+  const binary = await putAsset(e, rel, file, so, "application/octet-stream", true);
+  try {
+    await putAsset(e, rel, "cores.json", encoded, "application/json");
+  } catch (err) {
+    try { await binary.undo(); }
+    catch (rollback) { throw new Error("manifest publish failed and binary rollback failed: " + err.message + "; " + rollback.message); }
+    throw err;
+  }
+  await binary.finish();
+  byName[entry.name] = entry;
+}
+
+const HOLD_ANDROID = ["pcsx_rearmed", "ppsspp", "play"];
 // A buildbot build dated before the one already published is not an update: reject it and say so in the log.
 // Unparseable dates fall through (nothing proven older), so a format change cannot freeze the manifest.
 function olderThanPublished(id, cand, pub) {
@@ -187,13 +236,9 @@ export async function check(e, plat = "android") {
           continue;
         }
         const r = await processCore(e, id, n[id], P);
-        await putAsset(e, rel, r.file, r.so, "application/octet-stream");
-        byName[id] = r.entry; done.push(id + "@" + (r.entry.commit ? r.entry.commit.slice(0, 7) : "unverified"));
+        await publishCore(e, await getRelease(e, tag), tag, byName, r);
+        done.push(id + "@" + (r.entry.commit ? r.entry.commit.slice(0, 7) : "unverified"));
       } catch (x) { failed.push(id + ": " + x.message); n[id] = p[id] || null; }
-    }
-    if (done.length) {
-      const out = JSON.stringify({ schema: 1, cores: ids.filter(i => byName[i]).map(i => byName[i]) }, null, 1);
-      await putAsset(e, await getRelease(e, tag), "cores.json", new TextEncoder().encode(out), "application/json");
     }
     if (alerts.length) await alert(e, "cores: buildbot going backwards (" + plat + ")", "The mirror refused a build older than the published one on two runs in a row:\n\n" + alerts.join("\n") + "\n\nPublished manifest left unchanged. Check buildbot before the next run.");
     await issue(e, "cores update (" + plat + ")", "Run " + new Date().toISOString() + " into release '" + tag + "'. Published: " + (done.join(", ") || "none") + ". Failed: " + (failed.join("; ") || "none") + ". Rejected (build older than published): " + (rejected.join("; ") || "none") + ".");
@@ -212,11 +257,13 @@ export async function pushManual(e, id) {
   const lm = zr.headers.get("last-modified");
   const rel = await getRelease(e, tag);
   const mf0 = rel.assets && rel.assets.find(a => a.name === "cores.json");
+  let cur = { schema: 1, cores: [] };
   if (mf0) {
-    let cur0 = { schema: 1, cores: [] };
-    try { cur0 = await (await fetch(mf0.browser_download_url)).json(); } catch (x) {}
-    const pub0 = (cur0.cores || []).find(x => x.name === id);
-    const older = olderThanPublished(id, { m: lm }, pub0);
+    const res = await fetch(mf0.browser_download_url);
+    if (!res.ok) throw new Error("cannot read existing cores.json: " + res.status);
+    cur = await res.json();
+    if (!Array.isArray(cur.cores)) throw new Error("existing cores.json malformed, aborting");
+    const older = olderThanPublished(id, { m: lm }, cur.cores.find(x => x.name === id));
     if (older) throw new Error("rejected, " + older);
   }
   const so = await unzipFirst(await zr.arrayBuffer());
@@ -228,15 +275,8 @@ export async function pushManual(e, id) {
     source_url: BB + P.dir + id + P.suf + ".zip",
     license: c.license, build_date: lm, built_by: "libretro buildbot nightly " + P.label,
   };
-  await putAsset(e, rel, file, so, "application/octet-stream");
-  const rel2 = await getRelease(e, tag);
-  const mf = rel2.assets && rel2.assets.find(a => a.name === "cores.json");
-  let cur = { schema: 1, cores: [] };
-  if (mf) { try { cur = await (await fetch(mf.browser_download_url)).json(); } catch (x) {} }
-  const byName = Object.fromEntries((cur.cores || []).map(x => [x.name, x]));
-  byName[id] = entry;
-  const out = JSON.stringify({ schema: 1, cores: ids.filter(i => byName[i]).map(i => byName[i]) }, null, 1);
-  await putAsset(e, rel2, "cores.json", new TextEncoder().encode(out), "application/json");
+  const byName = Object.fromEntries(cur.cores.map(x => [x.name, x]));
+  await publishCore(e, rel, tag, byName, { file, so, entry });
   await issue(e, "cores update (android)", "Manual push of " + id + " into release '" + tag + "' at " + new Date().toISOString() + ". Source commit " + c.commit + " from buildbot index, unverified (source repo not publicly readable). sha256 " + entry.sha256 + ".");
   return entry;
 }
@@ -264,7 +304,7 @@ export default {
       await e.STATE.put("last", JSON.stringify({ at: new Date().toISOString(), r }));
       return new Response(JSON.stringify(r), { headers: { "content-type": "application/json" } });
     }
-    return new Response("core mirror watcher. Runs daily. guard=stale-reject-2026-12-09 order=oldest-first hold=pcsx_rearmed,ppsspp runs=3");
+    return new Response("core mirror watcher. Runs daily. guard=manifest-required-v1 order=oldest-first hold=pcsx_rearmed,ppsspp,play runs=3");
   },
 };
 
