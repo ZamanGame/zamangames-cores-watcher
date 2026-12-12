@@ -292,10 +292,17 @@ export async function check(e, plat = "android") {
       try {
         await publishManifest(e, await getRelease(e, tag), byName);
       } catch (err) {
-        for (const k of Object.keys(byName)) if (!(k in before)) delete byName[k];
+        // Restore the whole registration map, not just the new keys: a partial undo leaves
+        // updated cores pointing at entries that no longer match what is on the release.
+        for (const k of Object.keys(byName)) delete byName[k];
+        Object.assign(byName, before);
+        const stuck = [];
         for (const s of staged) {
           if (!s.st.binary) continue;
-          try { await s.st.binary.undo(); } catch (rollback) { console.warn("rollback failed for " + s.r.file + ": " + rollback.message); }
+          try { await s.st.binary.undo(); } catch (rollback) { stuck.push(s.r.file + ": " + rollback.message); }
+        }
+        if (stuck.length) {
+          await alert(e, "cores: publish rollback failed (" + plat + ")", "The manifest write failed and rolling back the uploaded binaries failed too, so a binary may sit on the release with no manifest entry pointing at it:\n\n" + stuck.join("\n") + "\n\nManifest write error: " + err.message + "\nRelease: " + tag);
         }
         for (const s of staged) { failed.push(s.id + ": manifest publish failed: " + err.message); n[s.id] = p[s.id] || null; }
         staged.length = 0;
