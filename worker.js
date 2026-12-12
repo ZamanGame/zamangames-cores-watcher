@@ -151,7 +151,7 @@ async function removeBackup(e, backup, name) {
 
 // Build the exact manifest before any binary write. Register from the same candidate
 // used for upload, never from a second list of allowed IDs.
-export async function publishCore(e, rel, tag, byName, candidate) {
+export async function publishCore(e, rel, tag, byName, candidate, deferManifest = false) {
   const { file, so, entry } = candidate;
   const next = { ...byName, [entry.name]: entry };
   const manifest = { schema: 1, cores: Object.values(next) };
@@ -165,6 +165,11 @@ export async function publishCore(e, rel, tag, byName, candidate) {
   const existing = (rel.assets || []).find(a => a.name === file);
   const unchanged = existing && existing.digest === "sha256:" + entry.sha256 && existing.size === entry.bytes;
   const binary = unchanged ? null : await putAsset(e, rel, file, so, "application/octet-stream", true);
+  if (deferManifest) {
+    // Two-phase publish: upload the binary now, write one manifest at the end of the run.
+    byName[entry.name] = entry;
+    return { binary, entry, file, encoded };
+  }
   try {
     await putAsset(e, rel, "cores.json", encoded, "application/json");
   } catch (err) {
@@ -185,6 +190,16 @@ export async function publishCore(e, rel, tag, byName, candidate) {
   else if (!manifest.cores.some(c => c.file === file + ".old" || c.url === expectedUrl + ".old")) {
     await removeBackup(e, (rel.assets || []).find(a => a.name === file + ".old"), file);
   }
+}
+
+// Single manifest write for a whole run. Every binary is already uploaded and verified
+// by the time this runs, so a client never sees a manifest pointing at a file that is
+// not there yet, and a failed write never leaves an unreferenced binary behind.
+export async function publishManifest(e, rel, byName) {
+  const manifest = { schema: 1, cores: Object.values(byName) };
+  const encoded = new TextEncoder().encode(JSON.stringify(manifest, null, 1));
+  await putAsset(e, rel, "cores.json", encoded, "application/json");
+  return manifest;
 }
 
 const HOLD_ANDROID = ["pcsx_rearmed", "ppsspp", "play"];
@@ -253,6 +268,8 @@ export async function check(e, plat = "android") {
     const MAXPER = 3;
     for (const id of todo.slice(MAXPER)) n[id] = p[id] || null;
     const rejected = [], alerts = [];
+    // Phase 1: upload every binary for this run, nothing is registered yet.
+    const staged = [], before = { ...byName };
     for (const id of todo.slice(0, MAXPER)) {
       try {
         const older = olderThanPublished(id, n[id], byName[id]);
@@ -266,9 +283,27 @@ export async function check(e, plat = "android") {
           continue;
         }
         const r = await processCore(e, id, n[id], P);
-        await publishCore(e, await getRelease(e, tag), tag, byName, r);
-        done.push(id + "@" + (r.entry.commit ? r.entry.commit.slice(0, 7) : "unverified"));
+        const st = await publishCore(e, await getRelease(e, tag), tag, byName, r, true);
+        staged.push({ id, r, st });
       } catch (x) { failed.push(id + ": " + x.message); n[id] = p[id] || null; }
+    }
+    // Phase 2: one manifest write for the whole run, only after every binary is in place.
+    if (staged.length) {
+      try {
+        await publishManifest(e, await getRelease(e, tag), byName);
+      } catch (err) {
+        for (const k of Object.keys(byName)) if (!(k in before)) delete byName[k];
+        for (const s of staged) {
+          if (!s.st.binary) continue;
+          try { await s.st.binary.undo(); } catch (rollback) { console.warn("rollback failed for " + s.r.file + ": " + rollback.message); }
+        }
+        for (const s of staged) { failed.push(s.id + ": manifest publish failed: " + err.message); n[s.id] = p[s.id] || null; }
+        staged.length = 0;
+      }
+    }
+    for (const s of staged) {
+      if (s.st.binary) { try { await s.st.binary.finish(); } catch (err) { console.warn("backup cleanup failed for " + s.r.file + ": " + err.message); } }
+      done.push(s.id + "@" + (s.r.entry.commit ? s.r.entry.commit.slice(0, 7) : "unverified"));
     }
     if (alerts.length) await alert(e, "cores: buildbot going backwards (" + plat + ")", "The mirror refused a build older than the published one on two runs in a row:\n\n" + alerts.join("\n") + "\n\nPublished manifest left unchanged. Check buildbot before the next run.");
     await issue(e, "cores update (" + plat + ")", "Run " + new Date().toISOString() + " into release '" + tag + "'. Published: " + (done.join(", ") || "none") + ". Failed: " + (failed.join("; ") || "none") + ". Rejected (build older than published): " + (rejected.join("; ") || "none") + ".");
